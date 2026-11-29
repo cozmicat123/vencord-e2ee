@@ -2,9 +2,9 @@ import type { MessageObject } from "@api/MessageEvents";
 import type { Message } from "@vencord/discord-types";
 import { DraftType, MessageCache, MessageStore, ReferencedMessageStore, SelectedChannelStore, showToast, UploadAttachmentStore, useEffect, useState, UserStore } from "@webpack/common";
 
-import { decrypt, encrypt, looksEncrypted, maxPlaintextBytes, PREFIX, type Preset, presetFromIndex, utf8Length } from "./crypto";
+import { decodeMessageHeaderPreset, decrypt, encrypt, looksEncrypted, maxPlaintextBytes, type Preset, utf8Length } from "./crypto";
 import { isForced, keyFor, prepare } from "./forcedKeys";
-import { clearMediaCache, getUploadDimensions, probeImageDimensions } from "./media";
+import { clearMediaCache, getUploadDimensions, probeImageDimensions, probeVideoDimensions } from "./media";
 import { extractSizeTag, type ParsedSizeTag } from "./sizeTag";
 import { getEffectiveKey, getSelectedPreset, getUserKey, shouldEncryptChannel } from "./state";
 
@@ -24,14 +24,15 @@ const MAX_WIRE_RECORDS = 2000;
 const BATCH_FLUSH_MS = 12;
 
 const wireRecords = new Map<string, WireRecord>();
-const inflightDecrypts = new Map<string, number>();
+const inflightDecrypts = new Map<string, { g: number; u: number; }>();
 const messageListeners = new Map<string, Set<() => void>>();
 
 const pendingContentUpdates = new Map<string, Map<string, string>>();
 const pendingRefUpdates = new Map<string, Map<string, string>>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
-let decryptEpoch = 0;
+let globalDecryptEpoch = 0;
+let userDecryptEpoch = 0;
 let replyStoreRef: { set?: (channelId: string, messageId: string, entry: any) => void; } | null = null;
 
 function flushPendingUpdates(): void {
@@ -124,18 +125,6 @@ function deleteWireRecord(messageId: string): void {
     }
 }
 
-function decodeHeaderPreset(wire: string): Preset | null {
-    try {
-        const b64 = wire.slice(PREFIX.length);
-        if (b64.length < 2) return null;
-        const bin = atob(b64.slice(0, 4));
-        if (!bin.length) return null;
-        return presetFromIndex(bin.charCodeAt(0) & 0x0f);
-    } catch {
-        return null;
-    }
-}
-
 function notifyMessage(messageId: string) {
     const set = messageListeners.get(messageId);
     if (!set) return;
@@ -170,13 +159,18 @@ export function setReplyStore(store: any): void {
 }
 
 async function decryptRecord(messageId: string, rec: WireRecord): Promise<void> {
-    const epoch = decryptEpoch;
-    inflightDecrypts.set(messageId, epoch);
+    const forced = isForced(rec.channelId);
+    const token = { g: globalDecryptEpoch, u: userDecryptEpoch };
+    const isStale = () =>
+        token.g !== globalDecryptEpoch
+        || (!forced && token.u !== userDecryptEpoch)
+        || inflightDecrypts.get(messageId) !== token;
+    inflightDecrypts.set(messageId, token);
 
     let key = getEffectiveKey(rec.channelId);
-    if (!key && isForced(rec.channelId)) {
+    if (!key && forced) {
         key = await prepare(rec.channelId);
-        if (epoch !== decryptEpoch || inflightDecrypts.get(messageId) !== epoch) return;
+        if (isStale()) return;
     }
 
     if (!key) {
@@ -186,7 +180,7 @@ async function decryptRecord(messageId: string, rec: WireRecord): Promise<void> 
     }
 
     const plain = await decrypt(rec.wireContent, key, rec.channelId, rec.senderId);
-    if (epoch !== decryptEpoch || inflightDecrypts.get(messageId) !== epoch) return;
+    if (isStale()) return;
 
     if (plain === null) {
         setWireRecord(messageId, { ...rec, status: "failed", plaintext: undefined, dims: undefined });
@@ -232,7 +226,7 @@ export function ingestRawMessage(msg: Partial<Message> & { referenced_message?: 
             senderId,
             wireContent: msg.content,
             status: "pending",
-            preset: decodeHeaderPreset(msg.content)
+            preset: decodeMessageHeaderPreset(msg.content)
         };
         setWireRecord(msg.id, rec);
         notifyMessage(msg.id);
@@ -275,9 +269,12 @@ export function scanChannel(channelId: string | null | undefined): void {
 }
 
 export function handleKeyChanged(reason: "set" | "clear"): void {
-    decryptEpoch++;
+    userDecryptEpoch++;
     clearMediaCache(false);
-    inflightDecrypts.clear();
+    for (const [id] of inflightDecrypts) {
+        const rec = wireRecords.get(id);
+        if (!rec || !isForced(rec.channelId)) inflightDecrypts.delete(id);
+    }
 
     const snapshot = Array.from(wireRecords.entries());
     if (reason === "clear") {
@@ -303,7 +300,7 @@ export function handleKeyChanged(reason: "set" | "clear"): void {
 }
 
 export function resetEngine(): void {
-    decryptEpoch++;
+    globalDecryptEpoch++;
     clearMediaCache(true);
     inflightDecrypts.clear();
     pendingContentUpdates.clear();
@@ -314,7 +311,6 @@ export function resetEngine(): void {
     flushPendingUpdates();
     wireRecords.clear();
     messageListeners.clear();
-    replyStoreRef = null;
 }
 
 async function encryptOutgoing(channelId: string, messageObj: MessageObject): Promise<void | { cancel: boolean; }> {
@@ -362,9 +358,14 @@ export async function handleBeforeMessageSend(channelId: string, messageObj: Mes
             if (!u) continue;
             dims = getUploadDimensions(u);
             if (dims) break;
-            if (u.isImage && u.item?.file) {
-                dims = await probeImageDimensions(u.item.file);
-                if (dims) break;
+            if (u.item?.file) {
+                if (u.isImage || u.item.file.type?.startsWith("image/")) {
+                    dims = await probeImageDimensions(u.item.file);
+                    if (dims) break;
+                } else if (u.isVideo || u.item.file.type?.startsWith("video/")) {
+                    dims = await probeVideoDimensions(u.item.file);
+                    if (dims) break;
+                }
             }
         }
         if (dims) {
@@ -374,7 +375,13 @@ export async function handleBeforeMessageSend(channelId: string, messageObj: Mes
     return encryptOutgoing(channelId, messageObj);
 }
 
-export function handleBeforeMessageEdit(channelId: string, _messageId: string, messageObj: MessageObject) {
+export function handleBeforeMessageEdit(channelId: string, messageId: string, messageObj: MessageObject) {
+    if (shouldEncryptChannel(channelId) && typeof messageObj.content === "string" && !looksEncrypted(messageObj.content) && !extractSizeTag(messageObj.content)) {
+        const dims = wireRecords.get(messageId)?.dims;
+        if (dims && dims.width > 0 && dims.height > 0) {
+            messageObj.content = `[sz:${dims.width},${dims.height}]${messageObj.content}`;
+        }
+    }
     return encryptOutgoing(channelId, messageObj);
 }
 

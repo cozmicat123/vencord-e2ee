@@ -1,13 +1,15 @@
 import type { CloudUpload, MessageAttachment } from "@vencord/discord-types";
 import { showToast, UserStore } from "@webpack/common";
 
+import { decryptStream } from "./crypto";
 import { decryptFileBytes, encryptFileBytes, terminateFileWorker } from "./fileWorker";
 import { addEncSuffix, isEncryptedFilename, randomFor } from "./fileNames";
 import { isForced, keyFor, prepare } from "./forcedKeys";
 import { getEffectiveKey, getSelectedPreset, getUserKey, shouldEncryptChannel } from "./state";
 
 export const AUTO_DECRYPT_IMAGE_MAX = 6 * 1024 * 1024;
-export const MAX_DECRYPT_BYTES = 64 * 1024 * 1024;
+export const MAX_DECRYPT_BYTES = 256 * 1024 * 1024;
+const STREAM_BLOB_BATCH_BYTES = 4 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 100;
 const ENCRYPTED_UPLOAD_MARK = Symbol("aegiresEncryptedUpload");
 
@@ -16,6 +18,7 @@ export type MediaStatus = "locked" | "loading" | "ready" | "failed" | "too_large
 
 export interface MediaState {
     status: MediaStatus;
+    channelId: string;
     blobUrl?: string;
     mime: string;
     kind: MediaKind;
@@ -24,14 +27,14 @@ export interface MediaState {
 
 const EXT_TO_MIME: Readonly<Record<string, string>> = {
     jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif",
-    webp: "image/webp", avif: "image/avif", bmp: "image/bmp", svg: "image/svg+xml",
+    webp: "image/webp", avif: "image/avif", bmp: "image/bmp", apng: "image/apng", svg: "image/svg+xml",
     mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", m4v: "video/mp4", "3gp": "video/3gpp", mkv: "video/x-matroska",
     mp3: "audio/mpeg", ogg: "audio/ogg", wav: "audio/wav", flac: "audio/flac", m4a: "audio/mp4", aac: "audio/aac", opus: "audio/opus",
     pdf: "application/pdf", txt: "text/plain", json: "application/json", zip: "application/zip"
 };
 
 const VIDEO_EXTS = new Set(["mp4", "mov", "webm", "m4v", "3gp", "mkv"]);
-const IMAGE_EXTS = new Set(["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp"]);
+const IMAGE_EXTS = new Set(["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "apng"]);
 const AUDIO_EXTS = new Set(["mp3", "ogg", "wav", "flac", "m4a", "aac", "opus"]);
 
 export function isEncryptedAttachment(a: Pick<MessageAttachment, "filename"> | null | undefined): boolean {
@@ -65,10 +68,11 @@ export function baseUrl(url: string): string {
 }
 
 const cache = new Map<string, MediaState>();
-const inflight = new Map<string, Promise<void>>();
+const inflight = new Map<string, { channelId: string; }>();
 const listeners = new Map<string, Set<() => void>>();
 const globalListeners = new Set<() => void>();
-let mediaEpoch = 0;
+let globalEpoch = 0;
+let userEpoch = 0;
 
 function notifyKey(key: string): void {
     const set = listeners.get(key);
@@ -83,13 +87,14 @@ function setEntry(key: string, entry: MediaState): void {
     cache.delete(key);
     cache.set(key, entry);
     if (cache.size > MAX_CACHE_ENTRIES) {
-        const oldestKey = cache.keys().next().value;
-        if (oldestKey !== undefined) {
-            const oldest = cache.get(oldestKey);
+        for (const k of cache.keys()) {
+            if (cache.size <= MAX_CACHE_ENTRIES) break;
+            if (listeners.has(k)) continue;
+            const oldest = cache.get(k);
             if (oldest?.blobUrl) {
                 try { URL.revokeObjectURL(oldest.blobUrl); } catch {}
             }
-            cache.delete(oldestKey);
+            cache.delete(k);
         }
     }
     notifyKey(key);
@@ -115,16 +120,26 @@ export function subscribeMedia(url: string, fn: () => void): () => void {
     };
 }
 
-export function clearMediaCache(terminateWorker = false): void {
-    mediaEpoch++;
-    for (const entry of cache.values()) {
-        if (entry.blobUrl) {
-            try { URL.revokeObjectURL(entry.blobUrl); } catch {}
+export function clearMediaCache(clearAll = false): void {
+    if (clearAll) {
+        globalEpoch++;
+        for (const entry of cache.values()) {
+            if (entry.blobUrl) { try { URL.revokeObjectURL(entry.blobUrl); } catch {} }
+        }
+        cache.clear();
+        inflight.clear();
+        terminateFileWorker();
+    } else {
+        userEpoch++;
+        for (const [k, entry] of cache) {
+            if (isForced(entry.channelId)) continue;
+            if (entry.blobUrl) { try { URL.revokeObjectURL(entry.blobUrl); } catch {} }
+            cache.delete(k);
+        }
+        for (const [k, rec] of inflight) {
+            if (!isForced(rec.channelId)) inflight.delete(k);
         }
     }
-    cache.clear();
-    inflight.clear();
-    if (terminateWorker) terminateFileWorker();
     for (const fn of globalListeners) fn();
 }
 
@@ -137,54 +152,105 @@ export function requestDecryptAttachment(
     if (inflight.has(key)) return;
     const { kind, mime } = classifyAttachment(attachment.filename);
 
-    if (attachment.size > MAX_DECRYPT_BYTES) {
-        setEntry(key, { status: "too_large", kind, mime, error: "File exceeds 64 MiB limit" });
+    const maxLabel = `File exceeds ${Math.round(MAX_DECRYPT_BYTES / (1024 * 1024))} MiB limit`;
+    if (typeof attachment.size === "number" && attachment.size > MAX_DECRYPT_BYTES) {
+        setEntry(key, { status: "too_large", channelId, kind, mime, error: maxLabel });
         return;
     }
 
-    const epoch = mediaEpoch;
-    setEntry(key, { status: "loading", kind, mime });
+    const forced = isForced(channelId);
+    const gEpoch = globalEpoch;
+    const uEpoch = userEpoch;
+    const isStale = () => gEpoch !== globalEpoch || (!forced && uEpoch !== userEpoch);
+    setEntry(key, { status: "loading", channelId, kind, mime });
 
-    const job = (async () => {
+    const inflightEntry = { channelId };
+    inflight.set(key, inflightEntry);
+
+    void (async () => {
         try {
             let master = getEffectiveKey(channelId);
-            if (!master && isForced(channelId)) {
+            if (!master && forced) {
                 master = await prepare(channelId);
-                if (epoch !== mediaEpoch) return;
+                if (isStale()) return;
             }
             if (!master) {
-                setEntry(key, { status: "locked", kind, mime });
+                setEntry(key, { status: "locked", channelId, kind, mime });
                 return;
             }
 
             const resp = await fetch(attachment.url);
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-            const wire = new Uint8Array(await resp.arrayBuffer());
-            if (epoch !== mediaEpoch) return;
-
-            const plain = await decryptFileBytes(wire, master, channelId, senderId);
-            if (epoch !== mediaEpoch) return;
-            if (!plain) {
-                setEntry(key, { status: "failed", kind, mime, error: "Decryption failed (wrong key or tampered)" });
+            const cl = Number(resp.headers.get("content-length"));
+            if (Number.isFinite(cl) && cl > MAX_DECRYPT_BYTES) {
+                try { await resp.body?.cancel(); } catch {}
+                setEntry(key, { status: "too_large", channelId, kind, mime, error: maxLabel });
                 return;
             }
 
-            const blob = new Blob([plain as BlobPart], { type: mime });
+            let blob: Blob;
+            if (resp.body && typeof resp.body.getReader === "function") {
+                const blobParts: Blob[] = [];
+                let batch: BlobPart[] = [];
+                let batchBytes = 0;
+                const flushBatch = () => {
+                    if (batch.length === 0) return;
+                    blobParts.push(new Blob(batch));
+                    batch = [];
+                    batchBytes = 0;
+                };
+                const status = await decryptStream(
+                    resp.body.getReader(),
+                    master,
+                    channelId,
+                    senderId,
+                    chunk => {
+                        batch.push(chunk as BlobPart);
+                        batchBytes += chunk.byteLength;
+                        if (batchBytes >= STREAM_BLOB_BATCH_BYTES) flushBatch();
+                    },
+                    MAX_DECRYPT_BYTES,
+                    isStale
+                );
+                if (status === "cancelled" || isStale()) return;
+                if (status === "too_large") {
+                    setEntry(key, { status: "too_large", channelId, kind, mime, error: maxLabel });
+                    return;
+                }
+                if (status !== "ok") {
+                    setEntry(key, { status: "failed", channelId, kind, mime, error: "Decryption failed (wrong key or tampered)" });
+                    return;
+                }
+                flushBatch();
+                blob = new Blob(blobParts, { type: mime });
+            } else {
+                const wire = new Uint8Array(await resp.arrayBuffer());
+                if (isStale()) return;
+                if (wire.length > MAX_DECRYPT_BYTES) {
+                    setEntry(key, { status: "too_large", channelId, kind, mime, error: maxLabel });
+                    return;
+                }
+                const plain = await decryptFileBytes(wire, master, channelId, senderId);
+                if (isStale()) return;
+                if (!plain) {
+                    setEntry(key, { status: "failed", channelId, kind, mime, error: "Decryption failed (wrong key or tampered)" });
+                    return;
+                }
+                blob = new Blob([plain as BlobPart], { type: mime });
+            }
             const blobUrl = URL.createObjectURL(blob);
-            if (epoch !== mediaEpoch) {
+            if (isStale()) {
                 try { URL.revokeObjectURL(blobUrl); } catch {}
                 return;
             }
-            setEntry(key, { status: "ready", blobUrl, kind, mime });
+            setEntry(key, { status: "ready", channelId, blobUrl, kind, mime });
         } catch (err) {
-            if (epoch !== mediaEpoch) return;
-            setEntry(key, { status: "failed", kind, mime, error: String(err instanceof Error ? err.message : err) });
+            if (isStale()) return;
+            setEntry(key, { status: "failed", channelId, kind, mime, error: String(err instanceof Error ? err.message : err) });
         } finally {
-            inflight.delete(key);
+            if (inflight.get(key) === inflightEntry) inflight.delete(key);
         }
     })();
-
-    inflight.set(key, job);
 }
 
 export async function probeImageDimensions(file: File): Promise<{ width: number; height: number; } | null> {
@@ -204,6 +270,37 @@ export async function probeImageDimensions(file: File): Promise<{ width: number;
             img.onload = () => resolve(img.naturalWidth > 0 && img.naturalHeight > 0 ? { width: img.naturalWidth, height: img.naturalHeight } : null);
             img.onerror = () => resolve(null);
             img.src = url;
+        });
+    } finally {
+        try { URL.revokeObjectURL(url); } catch {}
+    }
+}
+
+export async function probeVideoDimensions(file: File): Promise<{ width: number; height: number; } | null> {
+    if (typeof document === "undefined" || typeof URL === "undefined") return null;
+    const url = URL.createObjectURL(file);
+    const video = document.createElement("video");
+    video.preload = "metadata";
+    video.muted = true;
+    try {
+        return await new Promise(resolve => {
+            let done = false;
+            const finish = (dims: { width: number; height: number; } | null) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                video.removeAttribute("src");
+                try { video.load(); } catch {}
+                resolve(dims);
+            };
+            const timer = setTimeout(() => finish(null), 2000);
+            video.onloadedmetadata = () => finish(
+                video.videoWidth > 0 && video.videoHeight > 0
+                    ? { width: video.videoWidth, height: video.videoHeight }
+                    : null
+            );
+            video.onerror = () => finish(null);
+            video.src = url;
         });
     } finally {
         try { URL.revokeObjectURL(url); } catch {}
@@ -260,6 +357,9 @@ export async function encryptSingleUpload(upload: CloudUpload): Promise<void> {
 
         if (upload.isImage || (file.type && file.type.startsWith("image/"))) {
             const dims = await probeImageDimensions(file);
+            if (dims) uploadDimensions.set(upload, dims);
+        } else if (upload.isVideo || (file.type && file.type.startsWith("video/"))) {
+            const dims = await probeVideoDimensions(file);
             if (dims) uploadDimensions.set(upload, dims);
         }
 

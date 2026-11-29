@@ -17,6 +17,18 @@ import { useWireRecord } from "./engine";
 import { isForced, keyFor } from "./forcedKeys";
 import { clearUserKey, deriveAndSetUserKey, getSelectedPreset, setUserEnabled, toggleUserEnabled, useE2EEState } from "./state";
 
+function hasHoverPointer(): boolean {
+    return typeof window === "undefined"
+        || typeof window.matchMedia !== "function"
+        || !window.matchMedia("(hover: none)").matches;
+}
+
+function dismissTooltipTarget(el: EventTarget | null): void {
+    if (!(el instanceof HTMLElement)) return;
+    el.blur();
+    el.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body }));
+}
+
 export const LockIcon: IconComponent = ({ height = 20, width = 20, className }) => (
     <svg viewBox="0 0 24 24" height={height} width={width} className={className} fill="currentColor">
         <path d="M17 11V7a5 5 0 0 0-10 0v4H5a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2h-2Zm-8 0V7a3 3 0 1 1 6 0v4H9Z" />
@@ -132,10 +144,13 @@ export const E2EEChatBarButton: ChatBarButtonFactory = ({ isAnyChat, channel }) 
                     : "Aegires E2EE: PAUSED (click to enable, Shift+click or right-click for key settings)")
                 : "Aegires E2EE: Set session password";
 
+    const hoverable = hasHoverPointer();
+
     return (
         <ChatBarButton
             tooltip={tooltip}
             onClick={e => {
+                dismissTooltipTarget(e.currentTarget);
                 if (forced || !hasKey || e.shiftKey) {
                     openE2EEModal();
                 } else {
@@ -144,9 +159,13 @@ export const E2EEChatBarButton: ChatBarButtonFactory = ({ isAnyChat, channel }) 
             }}
             onContextMenu={e => {
                 e.preventDefault();
+                dismissTooltipTarget(e.currentTarget);
                 openE2EEModal();
             }}
-            buttonProps={{ "aria-haspopup": "dialog" }}
+            buttonProps={{
+                "aria-haspopup": "dialog",
+                ...(hoverable ? {} : { onMouseEnter: () => {} })
+            }}
         >
             {active
                 ? <LockIcon className={classes("vc-aegires-btn", forced ? "vc-aegires-btn-forced" : "vc-aegires-btn-on")} />
@@ -168,11 +187,18 @@ export function EncryptedBadge({ message }: { message: Message; }) {
             ? "Decrypting Aegires E2EE message..."
             : "Encrypted message — set the matching session password to decrypt";
 
+    const badge = (
+        <span
+            className={classes("vc-aegires-badge", decrypted ? "vc-aegires-badge-ok" : "vc-aegires-badge-locked")}
+            aria-label={tip}
+        >
+            <LockIcon width={14} height={14} />
+        </span>
+    );
+    if (!hasHoverPointer()) return badge;
     return (
         <TooltipContainer text={tip}>
-            <span className={classes("vc-aegires-badge", decrypted ? "vc-aegires-badge-ok" : "vc-aegires-badge-locked")}>
-                <LockIcon width={14} height={14} />
-            </span>
+            {badge}
         </TooltipContainer>
     );
 }

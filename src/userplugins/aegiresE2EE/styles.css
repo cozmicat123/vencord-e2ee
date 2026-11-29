@@ -105,6 +105,7 @@
 .vc-aegires-media-placeholder {
     justify-content: center;
     min-height: 64px;
+    max-height: 360px;
     color: var(--text-muted, #949ba4);
 }
 

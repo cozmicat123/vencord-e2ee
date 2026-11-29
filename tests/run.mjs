@@ -32,6 +32,7 @@ const rawNfkc = await cryptoMod.deriveKeyRaw(vec.keys.nfkc.password);
 assert.equal(b64(rawNfkc), vec.keys.nfkc.rawB64, "NFKC KDF mismatch");
 const rawForced = await cryptoMod.deriveKeyRaw("mojoen", "forced|" + vec.keys.forced.channelId);
 assert.equal(b64(rawForced), vec.keys.forced.rawB64, "forced KDF mismatch");
+await assert.rejects(() => cryptoMod.importMasterKey(new Uint8Array(16)), /invalid master key length/);
 const kUser = await cryptoMod.importMasterKey(rawUser);
 
 // 2. Sizes
@@ -86,6 +87,46 @@ for (const p of cryptoMod.PRESET_LIST) {
         tsOut.files.push({ preset: p.name, ch: "123456789012345678", se: "987654321098765432", len, wireB64: b64(fw) });
     }
 }
+
+// 6a. Streaming file decryption (arbitrary chunk splits, tamper, maxBytes)
+function makeMockReader(buf, splitSizes) {
+    let off = 0, idx = 0, cancelled = false;
+    return {
+        get cancelled() { return cancelled; },
+        async read() {
+            if (off >= buf.length) return { done: true };
+            const step = splitSizes[idx % splitSizes.length]; idx++;
+            const end = Math.min(off + step, buf.length);
+            const slice = buf.subarray(off, end);
+            off = end;
+            return { done: false, value: slice };
+        },
+        async cancel() { cancelled = true; }
+    };
+}
+for (const f of vec.files) {
+    const wire = unb64(f.wireB64);
+    for (const splits of [[1, 3, 7, 13, 1024], [17, 65536, 100000], [wire.length + 10]]) {
+        const parts = [];
+        const r = makeMockReader(wire, splits);
+        const st = await cryptoMod.decryptStream(r, kUser, f.ch, f.se, c => parts.push(c), wire.length);
+        assert.equal(st, "ok", "stream " + f.preset + " len=" + f.len);
+        assert.equal(Buffer.compare(Buffer.concat(parts), pattern(f.len)), 0, "stream bytes " + f.preset);
+    }
+    const overReader = makeMockReader(wire, [16]);
+    assert.equal(await cryptoMod.decryptStream(overReader, kUser, f.ch, f.se, () => {}, wire.length - 1), "too_large");
+    assert.equal(overReader.cancelled, true, "stream cancelled on too_large");
+    const bad = wire.slice(); bad[bad.length - 1] ^= 1;
+    assert.equal(await cryptoMod.decryptStream(makeMockReader(bad, [500]), kUser, f.ch, f.se, () => {}), "failed");
+}
+
+// 6b. Message header preset validation
+for (const m of tsOut.messages) {
+    assert.equal(cryptoMod.decodeMessageHeaderPreset(m.wire)?.name, m.preset, "header preset " + m.preset);
+}
+assert.equal(cryptoMod.decodeMessageHeaderPreset("§" + Buffer.from([0x32, 0, 0]).toString("base64")), null, "v3 rejected as msg");
+assert.equal(cryptoMod.decodeMessageHeaderPreset("§" + Buffer.from([0x2f, 0, 0]).toString("base64")), null, "invalid preset rejected");
+assert.equal(cryptoMod.decodeMessageHeaderPreset("hello"), null, "plaintext rejected");
 
 // 7. FileNames & SizeTag
 assert.match(fileNamesMod.randomFor("pic.PNG", "image/png"), /^[0-9a-f]{20}\.png$/);

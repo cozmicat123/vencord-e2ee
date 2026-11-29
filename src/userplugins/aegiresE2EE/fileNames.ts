@@ -2,7 +2,7 @@ const HEX = "0123456789abcdef";
 
 const MIME_TO_EXT: Readonly<Record<string, string>> = {
     "image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/gif": "gif",
-    "image/webp": "webp", "image/avif": "avif", "image/bmp": "bmp", "image/svg+xml": "svg",
+    "image/webp": "webp", "image/avif": "avif", "image/bmp": "bmp", "image/apng": "apng", "image/svg+xml": "svg",
     "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov", "video/x-matroska": "mkv",
     "audio/mpeg": "mp3", "audio/ogg": "ogg", "audio/wav": "wav", "audio/flac": "flac",
     "audio/mp4": "m4a", "audio/aac": "aac", "audio/opus": "opus",
