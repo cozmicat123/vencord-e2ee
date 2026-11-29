@@ -175,7 +175,9 @@ export function requestDecryptAttachment(
                 if (isStale()) return;
             }
             if (!master) {
-                setEntry(key, { status: "locked", channelId, kind, mime });
+                setEntry(key, forced
+                    ? { status: "failed", channelId, kind, mime, error: "Forced channel key derivation failed" }
+                    : { status: "locked", channelId, kind, mime });
                 return;
             }
 
@@ -315,7 +317,7 @@ export function getUploadDimensions(upload: CloudUpload): { width: number; heigh
 }
 
 export async function encryptSingleUpload(upload: CloudUpload): Promise<void> {
-    if (!upload || (upload as any)[ENCRYPTED_UPLOAD_MARK] || isEncryptedFilename(upload.filename)) return;
+    if (!upload || (upload as any)[ENCRYPTED_UPLOAD_MARK]) return;
     const inflight = pendingEncryptions.get(upload);
     if (inflight) return inflight;
 

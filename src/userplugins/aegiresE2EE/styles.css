@@ -100,12 +100,12 @@
     background: var(--background-secondary, rgba(0, 0, 0, 0.22));
     color: var(--text-normal, #dbdee1);
     font-size: 13px;
+    max-height: 360px;
 }
 
 .vc-aegires-media-placeholder {
     justify-content: center;
     min-height: 64px;
-    max-height: 360px;
     color: var(--text-muted, #949ba4);
 }
 

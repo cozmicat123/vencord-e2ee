@@ -1,5 +1,5 @@
 # STATE.md: shared memory. Read first on "start".
-Next: Run blind unbiased re-audit on `dev`, then merge `dev` -> `main` (and tag `v1.1.1` if shipping streaming uploads).
+Next: Confirm `v1.1.1` CI release & AMO `.xpi` signing succeed, then run live runtime checks (Discord webpack patches, CDN CORS, Vendroid `blob:` Save/Download, and Settings Diagnostics).
 
 ## Repos, Remotes & Pins
 - Plugin repo: `~/vc-work/e2ee` (branch `dev`, default `main`) = `https://github.com/cozmicat123/vencord-e2ee`
@@ -15,13 +15,13 @@ Next: Run blind unbiased re-audit on `dev`, then merge `dev` -> `main` (and tag 
 - `gcm192.ts`: AES-192-GCM via `@noble/ciphers` (Chromium WebCrypto rejects 192-bit keys).
 - `fileNames.ts` / `sizeTag.ts`: `<20hex>.enc.<ext>` naming (`FileNames.java` parity) and `[sz:W,H]` media dimension prefix parser.
 - `crypto.ts`: v2 message & v3 chunked file crypto (`encrypt`/`decrypt`/`encryptBytes`/`decryptBytes`/`encryptStream`/`decryptStream`), 32B master-key length enforcement, validated `decodeMessageHeaderPreset`, non-blocking AES-192 chunk yields. Zero DOM/Vencord/static-WASM imports.
-- `kdfWorker.ts`: single-use Blob Worker for Argon2id WASM (terminates immediately to free 64 MiB heap; lazy UMD fallback if CSP blocks workers; `onerror` + `onmessageerror` guarded).
+- `kdfWorker.ts`: single-use Blob Worker for Argon2id WASM (terminates immediately to free 64 MiB heap; verified lazy UMD `exports.argon2id` fallback if CSP blocks workers; `onerror` + `onmessageerror` guarded).
 - `fileWorker.ts`: Blob Worker for v3 file encrypt/decrypt (AES-128/256) with single-buffer output, 30s idle auto-terminate, and `crypto_fail` vs `transport_fail` distinction (no double-decrypt).
 - `forcedKeys.ts`: built-in channel key derivation (`1562876012675465326` -> `"mojoen"`, mirrors `ForcedKeys.java`).
 - `state.ts`: session RAM-only `CryptoKey` state (`userKey`, `userEnabled`, `deriving`), `derivationGen` race guard, toast notifications.
-- `media.ts`: streaming encrypted upload hook (`encryptStream` into 4 MiB Blob batches via `CloudUpload.prototype.upload` + `uploadFiles`), image+video dimension probing, streaming download decryption (`decryptStream` into 4 MiB Blob batches up to 256 MiB matching Aegires `ENC_VIDEO_MAX`), mount-safe LRU (100 entries) with forced-channel epoch isolation, `.apng` support.
+- `media.ts`: streaming encrypted upload hook (`encryptStream` into 4 MiB Blob batches via `CloudUpload.prototype.upload` + `uploadFiles`, guarded strictly by `ENCRYPTED_UPLOAD_MARK`), image+video dimension probing, streaming download decryption (`decryptStream` into 4 MiB Blob batches up to 256 MiB matching Aegires `ENC_VIDEO_MAX`, forced-channel KDF failure sets `"failed"`), mount-safe LRU (100 entries) with forced-channel epoch isolation, `.apng` support.
 - `engine.ts`: Flux message/reply ingestion, 12ms batched `MessageCache.commit`, LRU (2000) `WireRecord` map, preserved `replyStoreRef` on restart, fail-closed send/edit encryption preserving `[sz:W,H]`.
-- `ui.tsx` / `mediaUi.tsx` / `settings.tsx` / `styles.css`: lock button & modal (touch-safe tooltips via `(hover: none)` + blur/mouseout dismissal so tooltips never stick on mobile), inline media/file tiles (lazy `useWireRecord` only on encrypted attachments), JIT/WASM/WebCrypto diagnostics, `managedStyle`.
+- `ui.tsx` / `mediaUi.tsx` / `settings.tsx` / `styles.css`: lock button & modal (touch-safe tooltips via `(hover: none)` + blur/mouseout dismissal), inline media/file tiles (lazy `useWireRecord`, 360px `max-height` on cards/placeholders/media), JIT/WASM/WebCrypto diagnostics, `managedStyle`.
 - `index.tsx`: Vencord plugin entry, 3 webpack patches (`ReferencedMessageStore`, `uploadFiles`, `renderAttachments`), `CloudUpload.prototype.upload` hook.
 
 ## Verified Protocol & Platform Facts
@@ -35,3 +35,4 @@ Next: Run blind unbiased re-audit on `dev`, then merge `dev` -> `main` (and tag 
 ## Milestones
 - M1-M4 & v1.0.0: Core crypto, 2-way Java<->TS vectors, full Vencord plugin, encrypted media/files, AMO-signed `.xpi` — DONE.
 - v1.1.0: Full zero-truncation audit + hardening (touch-safe tooltips, streaming `decryptStream` 4 MiB Blob batching / 256 MiB cap, 30s-idle `fileWorker`, forced-channel epoch isolation in media & engine, mount-safe LRU, video `[sz:W,H]` + empty-caption edit preservation, `.apng`, `replyStoreRef` restart fix, 32B key guard, Vencord `ff5810d` + auto-updating `versions.env` CI), merged `dev` -> `main` and tagged `v1.1.0` — DONE.
+- v1.1.1: Streaming `encryptStream` uploads + blind zero-truncation re-audit fixes (forced-channel KDF failure `"failed"` state avoiding auto-decrypt loop, `ENCRYPTED_UPLOAD_MARK`-only upload skip for `*.enc` local files, 360px `max-height` on `.vc-aegires-media-card`, verified `kdfWorker.ts` UMD fallback), merged `dev` -> `main` and tagged `v1.1.1` — DONE.
