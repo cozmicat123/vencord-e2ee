@@ -2,9 +2,9 @@ import type { MessageObject } from "@api/MessageEvents";
 import type { Message } from "@vencord/discord-types";
 import { DraftType, MessageCache, MessageStore, ReferencedMessageStore, SelectedChannelStore, showToast, UploadAttachmentStore, useEffect, useState, UserStore } from "@webpack/common";
 
-import { decrypt, encrypt, looksEncrypted, maxPlaintextBytes, PREFIX, type Preset, presetFromIndex, utf8Length } from "./crypto";
+import { decodeMessageHeaderPreset, decrypt, encrypt, looksEncrypted, maxPlaintextBytes, type Preset, utf8Length } from "./crypto";
 import { isForced, keyFor, prepare } from "./forcedKeys";
-import { clearMediaCache, getUploadDimensions, probeImageDimensions } from "./media";
+import { clearMediaCache, getUploadDimensions, probeImageDimensions, probeVideoDimensions } from "./media";
 import { extractSizeTag, type ParsedSizeTag } from "./sizeTag";
 import { getEffectiveKey, getSelectedPreset, getUserKey, shouldEncryptChannel } from "./state";
 
@@ -124,18 +124,6 @@ function deleteWireRecord(messageId: string): void {
     }
 }
 
-function decodeHeaderPreset(wire: string): Preset | null {
-    try {
-        const b64 = wire.slice(PREFIX.length);
-        if (b64.length < 2) return null;
-        const bin = atob(b64.slice(0, 4));
-        if (!bin.length) return null;
-        return presetFromIndex(bin.charCodeAt(0) & 0x0f);
-    } catch {
-        return null;
-    }
-}
-
 function notifyMessage(messageId: string) {
     const set = messageListeners.get(messageId);
     if (!set) return;
@@ -232,7 +220,7 @@ export function ingestRawMessage(msg: Partial<Message> & { referenced_message?: 
             senderId,
             wireContent: msg.content,
             status: "pending",
-            preset: decodeHeaderPreset(msg.content)
+            preset: decodeMessageHeaderPreset(msg.content)
         };
         setWireRecord(msg.id, rec);
         notifyMessage(msg.id);
@@ -314,7 +302,6 @@ export function resetEngine(): void {
     flushPendingUpdates();
     wireRecords.clear();
     messageListeners.clear();
-    replyStoreRef = null;
 }
 
 async function encryptOutgoing(channelId: string, messageObj: MessageObject): Promise<void | { cancel: boolean; }> {
@@ -362,9 +349,14 @@ export async function handleBeforeMessageSend(channelId: string, messageObj: Mes
             if (!u) continue;
             dims = getUploadDimensions(u);
             if (dims) break;
-            if (u.isImage && u.item?.file) {
-                dims = await probeImageDimensions(u.item.file);
-                if (dims) break;
+            if (u.item?.file) {
+                if (u.isImage || u.item.file.type?.startsWith("image/")) {
+                    dims = await probeImageDimensions(u.item.file);
+                    if (dims) break;
+                } else if (u.isVideo || u.item.file.type?.startsWith("video/")) {
+                    dims = await probeVideoDimensions(u.item.file);
+                    if (dims) break;
+                }
             }
         }
         if (dims) {
@@ -374,7 +366,13 @@ export async function handleBeforeMessageSend(channelId: string, messageObj: Mes
     return encryptOutgoing(channelId, messageObj);
 }
 
-export function handleBeforeMessageEdit(channelId: string, _messageId: string, messageObj: MessageObject) {
+export function handleBeforeMessageEdit(channelId: string, messageId: string, messageObj: MessageObject) {
+    if (shouldEncryptChannel(channelId) && messageObj.content && !looksEncrypted(messageObj.content) && !extractSizeTag(messageObj.content)) {
+        const dims = wireRecords.get(messageId)?.dims;
+        if (dims && dims.width > 0 && dims.height > 0) {
+            messageObj.content = `[sz:${dims.width},${dims.height}]${messageObj.content}`;
+        }
+    }
     return encryptOutgoing(channelId, messageObj);
 }
 

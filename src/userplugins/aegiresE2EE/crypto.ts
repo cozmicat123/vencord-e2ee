@@ -48,6 +48,17 @@ export function looksEncrypted(s: string | null | undefined): s is string {
     return typeof s === "string" && s.startsWith(PREFIX);
 }
 
+export function decodeMessageHeaderPreset(wire: string | null | undefined): Preset | null {
+    if (!looksEncrypted(wire)) return null;
+    const b64 = wire.slice(PREFIX.length);
+    if (b64.length < 2) return null;
+    const raw = fromBase64(b64.slice(0, Math.min(4, b64.length)));
+    if (!raw || raw.length < 1) return null;
+    const header = raw[0];
+    if ((header >> 4) !== VERSION_MESSAGE) return null;
+    return presetFromIndex(header & 0x0f);
+}
+
 export interface ArgonParams {
     readonly parallelism: number;
     readonly iterations: number;
@@ -74,7 +85,12 @@ export async function deriveKeyRaw(password: string | null | undefined, context?
     const pw = enc.encode(password.normalize("NFKC"));
     const salt = context !== undefined ? enc.encode("dcenc2|ctx|" + context) : USER_KEY_SALT;
     try {
-        return await rawKdfProvider(pw.slice(), salt.slice(), ARGON_PARAMS);
+        const out = await rawKdfProvider(pw.slice(), salt.slice(), ARGON_PARAMS);
+        if (!out || out.length !== MASTER_LEN) {
+            out?.fill(0);
+            return null;
+        }
+        return out;
     } catch {
         return null;
     } finally {
@@ -83,6 +99,7 @@ export async function deriveKeyRaw(password: string | null | undefined, context?
 }
 
 export async function importMasterKey(raw: Uint8Array): Promise<MasterKey> {
+    if (raw.length !== MASTER_LEN) throw new Error("aegiresE2EE: invalid master key length");
     return crypto.subtle.importKey("raw", raw as BufferSource, "HKDF", false, ["deriveBits"]);
 }
 
@@ -379,6 +396,9 @@ export async function encryptBytes(
                 : gcm192(true, key, nonce, preset.tagBytes, aad, slice);
             out.set(ct, outPos);
             outPos += ct.length;
+            if (!aesKey && !last && (counter & 15) === 15) {
+                await new Promise(r => setTimeout(r, 0));
+            }
         }
         return out;
     } catch {
@@ -420,13 +440,14 @@ export async function decryptBytes(
         const chunkCt = FILE_CHUNK + preset.tagBytes;
         const chunks = Math.ceil(body.length / chunkCt);
         if (chunks > 0xffffffff) return null;
-        const plainParts: Uint8Array[] = [];
-        let totalLen = 0;
+        const lastLen = body.length - (chunks - 1) * chunkCt;
+        if (lastLen < preset.tagBytes) return null;
+        const out = new Uint8Array(body.length - chunks * preset.tagBytes);
+        let outPos = 0;
 
         for (let counter = 0; counter < chunks; counter++) {
             const start = counter * chunkCt;
             const end = Math.min(start + chunkCt, body.length);
-            if (end - start < preset.tagBytes) return null;
             const last = counter === chunks - 1;
             const nonce = chunkNonce(noncePrefix, counter, last);
             const slice = body.subarray(start, end);
@@ -437,19 +458,173 @@ export async function decryptBytes(
                     slice as BufferSource
                 ))
                 : gcm192(false, key, nonce, preset.tagBytes, aad, slice);
-            plainParts.push(pt);
-            totalLen += pt.length;
-        }
-        const out = new Uint8Array(totalLen);
-        let pos = 0;
-        for (const p of plainParts) {
-            out.set(p, pos);
-            pos += p.length;
+            out.set(pt, outPos);
+            outPos += pt.length;
+            if (!aesKey && !last && (counter & 15) === 15) {
+                await new Promise(r => setTimeout(r, 0));
+            }
         }
         return out;
     } catch {
         return null;
     } finally {
         okm?.fill(0);
+    }
+}
+
+export interface ByteStreamReader {
+    read(): Promise<{ done: boolean; value?: Uint8Array; }>;
+    cancel?(reason?: unknown): Promise<void>;
+}
+
+export type StreamDecryptResult = "ok" | "too_large" | "cancelled" | "failed";
+
+class ByteQueue {
+    private chunks: Uint8Array[] = [];
+    private headOffset = 0;
+    public length = 0;
+
+    push(chunk: Uint8Array): void {
+        if (chunk.length === 0) return;
+        this.chunks.push(chunk);
+        this.length += chunk.length;
+    }
+
+    take(n: number): Uint8Array {
+        if (n === 0) return new Uint8Array(0);
+        const first = this.chunks[0];
+        const avail = first.length - this.headOffset;
+        if (avail >= n) {
+            const view = first.subarray(this.headOffset, this.headOffset + n);
+            this.headOffset += n;
+            this.length -= n;
+            if (this.headOffset === first.length) {
+                this.chunks.shift();
+                this.headOffset = 0;
+            }
+            return view;
+        }
+        const out = new Uint8Array(n);
+        let pos = 0;
+        while (pos < n) {
+            const cur = this.chunks[0];
+            const takeLen = Math.min(n - pos, cur.length - this.headOffset);
+            out.set(cur.subarray(this.headOffset, this.headOffset + takeLen), pos);
+            pos += takeLen;
+            this.headOffset += takeLen;
+            this.length -= takeLen;
+            if (this.headOffset === cur.length) {
+                this.chunks.shift();
+                this.headOffset = 0;
+            }
+        }
+        return out;
+    }
+}
+
+export async function decryptStream(
+    reader: ByteStreamReader,
+    master: MasterKey,
+    channelId: string,
+    senderId: string,
+    onPlainChunk: (chunk: Uint8Array) => void,
+    maxBytes = 0,
+    isCancelled?: () => boolean
+): Promise<StreamDecryptResult> {
+    if (!reader || !master || !channelId || !senderId) return "failed";
+    const q = new ByteQueue();
+    let eof = false;
+    let totalRead = 0;
+    let okm: Uint8Array | null = null;
+    let result: StreamDecryptResult = "failed";
+
+    const fillTo = async (minBytes: number): Promise<"ok" | "too_large" | "cancelled"> => {
+        while (!eof && q.length < minBytes) {
+            if (isCancelled?.()) return "cancelled";
+            const step = await reader.read();
+            if (isCancelled?.()) return "cancelled";
+            if (step.done) {
+                eof = true;
+                break;
+            }
+            const val = step.value;
+            if (val && val.length > 0) {
+                totalRead += val.length;
+                if (maxBytes > 0 && totalRead > maxBytes) return "too_large";
+                q.push(val);
+            }
+        }
+        return "ok";
+    };
+
+    try {
+        const hdrStatus = await fillTo(1 + SALT_LEN);
+        if (hdrStatus !== "ok") { result = hdrStatus; return result; }
+        if (q.length < 1 + SALT_LEN) return "failed";
+
+        const hdrSalt = q.take(1 + SALT_LEN);
+        const header = hdrSalt[0];
+        if ((header >> 4) !== VERSION_FILE) return "failed";
+        const preset = presetFromIndex(header & 0x0f);
+        if (!preset) return "failed";
+        const salt = hdrSalt.slice(1, 1 + SALT_LEN);
+
+        const info = buildInfo("file", preset, channelId, senderId);
+        okm = await hkdf(master, salt, info, preset.keyBytes + FILE_PREFIX_LEN);
+        const key = okm.subarray(0, preset.keyBytes);
+        const noncePrefix = okm.subarray(preset.keyBytes);
+        const aad = buildAad(header, salt, info);
+
+        const aesKey = preset.keyBytes === 24
+            ? null
+            : await crypto.subtle.importKey("raw", key as BufferSource, "AES-GCM", false, ["decrypt"]);
+
+        const chunkCt = FILE_CHUNK + preset.tagBytes;
+        let counter = 0;
+
+        while (true) {
+            const st = await fillTo(chunkCt + 1);
+            if (st !== "ok") { result = st; return result; }
+            if (q.length > chunkCt) {
+                if (counter >= 0xffffffff) return "failed";
+                const slice = q.take(chunkCt);
+                const nonce = chunkNonce(noncePrefix, counter, false);
+                const pt = aesKey
+                    ? new Uint8Array(await crypto.subtle.decrypt(
+                        { name: "AES-GCM", iv: nonce as BufferSource, additionalData: aad as BufferSource, tagLength: preset.tagBytes * 8 },
+                        aesKey,
+                        slice as BufferSource
+                    ))
+                    : gcm192(false, key, nonce, preset.tagBytes, aad, slice);
+                if (isCancelled?.()) { result = "cancelled"; return result; }
+                onPlainChunk(pt);
+                counter++;
+                if (!aesKey && (counter & 15) === 0) {
+                    await new Promise(r => setTimeout(r, 0));
+                }
+            } else {
+                if (q.length < preset.tagBytes || q.length > chunkCt || counter >= 0xffffffff) return "failed";
+                const slice = q.take(q.length);
+                const nonce = chunkNonce(noncePrefix, counter, true);
+                const pt = aesKey
+                    ? new Uint8Array(await crypto.subtle.decrypt(
+                        { name: "AES-GCM", iv: nonce as BufferSource, additionalData: aad as BufferSource, tagLength: preset.tagBytes * 8 },
+                        aesKey,
+                        slice as BufferSource
+                    ))
+                    : gcm192(false, key, nonce, preset.tagBytes, aad, slice);
+                if (isCancelled?.()) { result = "cancelled"; return result; }
+                onPlainChunk(pt);
+                result = "ok";
+                return result;
+            }
+        }
+    } catch {
+        return "failed";
+    } finally {
+        okm?.fill(0);
+        if (result !== "ok") {
+            try { await reader.cancel?.(); } catch {}
+        }
     }
 }

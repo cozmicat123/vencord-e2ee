@@ -81,10 +81,12 @@ async function runInWorker(password: Uint8Array, salt: Uint8Array, params: Argon
                     resolve(null);
                 }
             };
-            worker.onerror = () => {
+            worker.onerror = ev => {
+                ev.preventDefault?.();
                 workerBlocked = true;
                 resolve(null);
             };
+            worker.onmessageerror = () => resolve(null);
             worker.postMessage({ password: pwBuf, salt: saltBuf, params }, [pwBuf, saltBuf]);
         });
     } catch {

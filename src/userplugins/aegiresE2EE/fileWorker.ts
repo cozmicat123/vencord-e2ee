@@ -1,5 +1,7 @@
 import { decryptBytes, encryptBytes, type MasterKey, type Preset } from "./crypto";
 
+const WORKER_IDLE_MS = 30_000;
+
 const WORKER_SRC = `
 const VERSION_FILE = 3, SALT_LEN = 16, FILE_CHUNK = 64 * 1024, FILE_PREFIX_LEN = 7;
 const PRESETS = [{ index: 0, keyBytes: 16, tagBytes: 12 }, { index: 1, keyBytes: 24, tagBytes: 14 }, { index: 2, keyBytes: 32, tagBytes: 16 }];
@@ -38,12 +40,13 @@ self.onmessage = async (ev) => {
             const p = PRESETS[presetIndex];
             if (!p || p.keyBytes === 24) throw new Error("unsupported");
             const plain = new Uint8Array(buffer), header = (VERSION_FILE << 4) | p.index;
+            const chunks = Math.max(1, Math.ceil(plain.length / FILE_CHUNK));
+            if (chunks > 0xffffffff) throw new Error("too-many-chunks");
             const salt = crypto.getRandomValues(new Uint8Array(SALT_LEN));
             const info = buildInfo(p.index, channelId, senderId);
             okm = await hkdf(master, salt, info, p.keyBytes + FILE_PREFIX_LEN);
             const aesKey = await crypto.subtle.importKey("raw", okm.subarray(0, p.keyBytes), "AES-GCM", false, ["encrypt"]);
             const prefix = okm.subarray(p.keyBytes), aad = buildAad(header, salt, info);
-            const chunks = Math.max(1, Math.ceil(plain.length / FILE_CHUNK));
             const out = new Uint8Array(1 + SALT_LEN + plain.length + chunks * p.tagBytes);
             out[0] = header; out.set(salt, 1);
             let pos = 1 + SALT_LEN;
@@ -67,24 +70,24 @@ self.onmessage = async (ev) => {
             if (!p || p.keyBytes === 24) throw new Error("unsupported");
             const salt = wire.subarray(1, 1 + SALT_LEN), body = wire.subarray(1 + SALT_LEN);
             if (body.length < p.tagBytes) throw new Error("short");
+            const chunkCt = FILE_CHUNK + p.tagBytes, chunks = Math.ceil(body.length / chunkCt);
+            if (chunks > 0xffffffff) throw new Error("too-many-chunks");
+            const lastLen = body.length - (chunks - 1) * chunkCt;
+            if (lastLen < p.tagBytes) throw new Error("short-chunk");
             const info = buildInfo(p.index, channelId, senderId);
             okm = await hkdf(master, salt, info, p.keyBytes + FILE_PREFIX_LEN);
             const aesKey = await crypto.subtle.importKey("raw", okm.subarray(0, p.keyBytes), "AES-GCM", false, ["decrypt"]);
             const prefix = okm.subarray(p.keyBytes), aad = buildAad(header, salt, info);
-            const chunkCt = FILE_CHUNK + p.tagBytes, chunks = Math.ceil(body.length / chunkCt);
-            const parts = []; let total = 0;
+            const out = new Uint8Array(body.length - chunks * p.tagBytes);
+            let pos = 0;
             for (let c = 0; c < chunks; c++) {
                 const start = c * chunkCt, end = Math.min(start + chunkCt, body.length);
-                if (end - start < p.tagBytes) throw new Error("short-chunk");
                 const pt = new Uint8Array(await crypto.subtle.decrypt(
                     { name: "AES-GCM", iv: chunkNonce(prefix, c, c === chunks - 1), additionalData: aad, tagLength: p.tagBytes * 8 },
                     aesKey, body.subarray(start, end)
                 ));
-                parts.push(pt); total += pt.length;
+                out.set(pt, pos); pos += pt.length;
             }
-            const out = new Uint8Array(total);
-            let pos = 0;
-            for (const pt of parts) { out.set(pt, pos); pos += pt.length; }
             self.postMessage({ id, ok: true, buffer: out.buffer }, [out.buffer]);
             return;
         }
@@ -97,12 +100,40 @@ self.onmessage = async (ev) => {
 };
 `;
 
-let worker: Worker | null = null, workerUrl: string | null = null, workerDisabled = false, nextId = 1;
-const pending = new Map<number, (buf: Uint8Array | null) => void>();
+type WorkerResult =
+    | { status: "ok"; data: Uint8Array; }
+    | { status: "crypto_fail"; }
+    | { status: "transport_fail"; };
+
+let worker: Worker | null = null;
+let workerUrl: string | null = null;
+let workerDisabled = false;
+let nextId = 1;
+let idleTimer: ReturnType<typeof setTimeout> | null = null;
+const pending = new Map<number, (res: WorkerResult) => void>();
+
+function clearIdleTimer(): void {
+    if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+    }
+}
+
+function scheduleIdleTerminate(): void {
+    clearIdleTimer();
+    if (pending.size === 0 && worker) {
+        idleTimer = setTimeout(() => {
+            if (pending.size === 0) terminateFileWorker();
+        }, WORKER_IDLE_MS);
+    }
+}
 
 function getWorker(): Worker | null {
     if (workerDisabled || typeof Worker === "undefined" || typeof Blob === "undefined" || typeof URL === "undefined") return null;
-    if (worker) return worker;
+    if (worker) {
+        clearIdleTimer();
+        return worker;
+    }
     try {
         workerUrl = URL.createObjectURL(new Blob([WORKER_SRC], { type: "application/javascript" }));
         worker = new Worker(workerUrl);
@@ -111,47 +142,88 @@ function getWorker(): Worker | null {
             const res = pending.get(id);
             if (!res) return;
             pending.delete(id);
-            res(ok && buffer instanceof ArrayBuffer ? new Uint8Array(buffer) : null);
+            if (ok && buffer instanceof ArrayBuffer) {
+                res({ status: "ok", data: new Uint8Array(buffer) });
+            } else {
+                res({ status: "crypto_fail" });
+            }
+            scheduleIdleTerminate();
         };
-        worker.onerror = () => { workerDisabled = true; terminateFileWorker(); };
+        worker.onerror = ev => {
+            ev.preventDefault?.();
+            workerDisabled = true;
+            terminateFileWorker();
+        };
+        worker.onmessageerror = () => {
+            workerDisabled = true;
+            terminateFileWorker();
+        };
         return worker;
     } catch {
-        workerDisabled = true; terminateFileWorker(); return null;
+        workerDisabled = true;
+        terminateFileWorker();
+        return null;
     }
 }
 
 export function terminateFileWorker(): void {
+    clearIdleTimer();
     if (worker) { try { worker.terminate(); } catch {} worker = null; }
     if (workerUrl) { try { URL.revokeObjectURL(workerUrl); } catch {} workerUrl = null; }
-    for (const res of pending.values()) res(null);
+    for (const res of pending.values()) res({ status: "transport_fail" });
     pending.clear();
 }
 
-function runWorkerJob(msg: Record<string, unknown>, transfer: ArrayBuffer): Promise<Uint8Array | null> {
+function runWorkerJob(msg: Record<string, unknown>, transfer: ArrayBuffer): Promise<WorkerResult> {
     const w = getWorker();
-    if (!w) return Promise.resolve(null);
+    if (!w) return Promise.resolve({ status: "transport_fail" });
     return new Promise(resolve => {
         const id = nextId++;
         pending.set(id, resolve);
-        try { w.postMessage({ ...msg, id }, [transfer]); }
-        catch { pending.delete(id); workerDisabled = true; terminateFileWorker(); resolve(null); }
+        try {
+            w.postMessage({ ...msg, id }, [transfer]);
+        } catch {
+            pending.delete(id);
+            workerDisabled = true;
+            terminateFileWorker();
+            resolve({ status: "transport_fail" });
+        }
     });
 }
 
-export async function encryptFileBytes(plaintext: Uint8Array, master: MasterKey, preset: Preset, channelId: string, senderId: string): Promise<Uint8Array | null> {
+export async function encryptFileBytes(
+    plaintext: Uint8Array,
+    master: MasterKey,
+    preset: Preset,
+    channelId: string,
+    senderId: string
+): Promise<Uint8Array | null> {
     if (preset.keyBytes !== 24 && !workerDisabled) {
         const copy = plaintext.slice();
-        const res = await runWorkerJob({ op: "encrypt", buffer: copy.buffer, master, presetIndex: preset.index, channelId, senderId }, copy.buffer);
-        if (res) return res;
+        const res = await runWorkerJob(
+            { op: "encrypt", buffer: copy.buffer, master, presetIndex: preset.index, channelId, senderId },
+            copy.buffer
+        );
+        if (res.status === "ok") return res.data;
+        if (res.status === "crypto_fail") return null;
     }
     return encryptBytes(plaintext, master, preset, channelId, senderId);
 }
 
-export async function decryptFileBytes(wire: Uint8Array, master: MasterKey, channelId: string, senderId: string): Promise<Uint8Array | null> {
+export async function decryptFileBytes(
+    wire: Uint8Array,
+    master: MasterKey,
+    channelId: string,
+    senderId: string
+): Promise<Uint8Array | null> {
     if (wire.length >= 1 && (wire[0] & 0x0f) !== 1 && !workerDisabled) {
         const copy = wire.slice();
-        const res = await runWorkerJob({ op: "decrypt", buffer: copy.buffer, master, channelId, senderId }, copy.buffer);
-        if (res) return res;
+        const res = await runWorkerJob(
+            { op: "decrypt", buffer: copy.buffer, master, channelId, senderId },
+            copy.buffer
+        );
+        if (res.status === "ok") return res.data;
+        if (res.status === "crypto_fail") return null;
     }
     return decryptBytes(wire, master, channelId, senderId);
 }

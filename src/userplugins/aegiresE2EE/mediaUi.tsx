@@ -58,6 +58,7 @@ function EncryptedAttachmentTile({ attachment, channelId, senderId, dims }: Tile
     const keyAvailable = hasKey || forced;
     const { kind } = classifyAttachment(attachment.filename);
     const displayName = cleanDisplayFilename(attachment.filename);
+    const size = typeof attachment.size === "number" ? attachment.size : 0;
 
     const [state, setState] = useState<MediaState | undefined>(() => getMediaState(attachment.url));
 
@@ -69,12 +70,12 @@ function EncryptedAttachmentTile({ attachment, channelId, senderId, dims }: Tile
     useEffect(() => {
         if (!keyAvailable) return;
         if (state && state.status !== "locked") return;
-        if (kind === "image" && attachment.size <= AUTO_DECRYPT_IMAGE_MAX) {
+        if (kind === "image" && size <= AUTO_DECRYPT_IMAGE_MAX) {
             requestDecryptAttachment(attachment, channelId, senderId);
         }
-    }, [keyAvailable, attachment.url, attachment.size, kind, channelId, senderId, state?.status]);
+    }, [keyAvailable, attachment.url, size, kind, channelId, senderId, state?.status]);
 
-    const aspectStyle = kind === "image" && dims && dims.width > 0 && dims.height > 0
+    const aspectStyle = (kind === "image" || kind === "video") && dims && dims.width > 0 && dims.height > 0
         ? { aspectRatio: `${dims.width} / ${dims.height}` }
         : undefined;
 
@@ -136,9 +137,9 @@ function EncryptedAttachmentTile({ attachment, channelId, senderId, dims }: Tile
         );
     }
 
-    if (state?.status === "too_large" || attachment.size > MAX_DECRYPT_BYTES) {
+    if (state?.status === "too_large" || size > MAX_DECRYPT_BYTES) {
         return h("div", { className: "vc-aegires-media-card" },
-            h("span", { className: "vc-aegires-media-name" }, `Encrypted ${kind}: ${displayName} (${formatBytes(attachment.size)}) — exceeds 64 MiB limit`)
+            h("span", { className: "vc-aegires-media-name" }, `Encrypted ${kind}: ${displayName} (${formatBytes(attachment.size)}) — exceeds ${Math.round(MAX_DECRYPT_BYTES / (1024 * 1024))} MiB limit`)
         );
     }
 
@@ -163,16 +164,13 @@ function EncryptedAttachmentTile({ attachment, channelId, senderId, dims }: Tile
     );
 }
 
-export function EncryptedAttachmentsAccessory({ message }: { message: Message; }) {
-    const encAttachments = message?.attachments?.filter(isEncryptedAttachment) ?? [];
-    const wireRec = useWireRecord(message?.id);
-    if (encAttachments.length === 0 || !message?.author?.id) return null;
-
+function EncryptedAttachmentsList({ message, attachments }: { message: Message; attachments: MessageAttachment[]; }) {
+    const wireRec = useWireRecord(message.id);
     let usedDims = false;
     return h("div", { className: "vc-aegires-media-list" },
-        encAttachments.map(att => {
+        attachments.map(att => {
             const { kind } = classifyAttachment(att.filename);
-            const dims = !usedDims && kind === "image" && wireRec?.dims
+            const dims = !usedDims && (kind === "image" || kind === "video") && wireRec?.dims
                 ? (usedDims = true, wireRec.dims)
                 : undefined;
             return h(EncryptedAttachmentTile, {
@@ -184,4 +182,10 @@ export function EncryptedAttachmentsAccessory({ message }: { message: Message; }
             });
         })
     );
+}
+
+export function EncryptedAttachmentsAccessory({ message }: { message: Message; }) {
+    const encAttachments = message?.attachments?.filter(isEncryptedAttachment) ?? [];
+    if (encAttachments.length === 0 || !message?.author?.id) return null;
+    return h(EncryptedAttachmentsList, { message, attachments: encAttachments });
 }
