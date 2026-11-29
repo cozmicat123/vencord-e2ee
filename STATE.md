@@ -1,5 +1,5 @@
 # STATE.md: shared memory. Read first on "start".
-Next: Run full zero-truncation final audit on pushed code, verify CI build on `dev`, then merge `dev` -> `main` (and tag if releasing v1.1.0).
+Next: Verify CI build on `dev` after final audit polish, merge `dev` -> `main`, and optionally tag `v1.1.0` (for AMO-signed Firefox `.xpi`).
 
 ## Repos, Remotes & Pins
 - Plugin repo: `~/vc-work/e2ee` (branch `dev`, default `main`) = `https://github.com/cozmicat123/vencord-e2ee`

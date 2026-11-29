@@ -32,6 +32,7 @@ const rawNfkc = await cryptoMod.deriveKeyRaw(vec.keys.nfkc.password);
 assert.equal(b64(rawNfkc), vec.keys.nfkc.rawB64, "NFKC KDF mismatch");
 const rawForced = await cryptoMod.deriveKeyRaw("mojoen", "forced|" + vec.keys.forced.channelId);
 assert.equal(b64(rawForced), vec.keys.forced.rawB64, "forced KDF mismatch");
+await assert.rejects(() => cryptoMod.importMasterKey(new Uint8Array(16)), /invalid master key length/);
 const kUser = await cryptoMod.importMasterKey(rawUser);
 
 // 2. Sizes

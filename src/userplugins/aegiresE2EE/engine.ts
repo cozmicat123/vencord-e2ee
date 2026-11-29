@@ -24,14 +24,15 @@ const MAX_WIRE_RECORDS = 2000;
 const BATCH_FLUSH_MS = 12;
 
 const wireRecords = new Map<string, WireRecord>();
-const inflightDecrypts = new Map<string, number>();
+const inflightDecrypts = new Map<string, { g: number; u: number; }>();
 const messageListeners = new Map<string, Set<() => void>>();
 
 const pendingContentUpdates = new Map<string, Map<string, string>>();
 const pendingRefUpdates = new Map<string, Map<string, string>>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
-let decryptEpoch = 0;
+let globalDecryptEpoch = 0;
+let userDecryptEpoch = 0;
 let replyStoreRef: { set?: (channelId: string, messageId: string, entry: any) => void; } | null = null;
 
 function flushPendingUpdates(): void {
@@ -158,13 +159,18 @@ export function setReplyStore(store: any): void {
 }
 
 async function decryptRecord(messageId: string, rec: WireRecord): Promise<void> {
-    const epoch = decryptEpoch;
-    inflightDecrypts.set(messageId, epoch);
+    const forced = isForced(rec.channelId);
+    const token = { g: globalDecryptEpoch, u: userDecryptEpoch };
+    const isStale = () =>
+        token.g !== globalDecryptEpoch
+        || (!forced && token.u !== userDecryptEpoch)
+        || inflightDecrypts.get(messageId) !== token;
+    inflightDecrypts.set(messageId, token);
 
     let key = getEffectiveKey(rec.channelId);
-    if (!key && isForced(rec.channelId)) {
+    if (!key && forced) {
         key = await prepare(rec.channelId);
-        if (epoch !== decryptEpoch || inflightDecrypts.get(messageId) !== epoch) return;
+        if (isStale()) return;
     }
 
     if (!key) {
@@ -174,7 +180,7 @@ async function decryptRecord(messageId: string, rec: WireRecord): Promise<void> 
     }
 
     const plain = await decrypt(rec.wireContent, key, rec.channelId, rec.senderId);
-    if (epoch !== decryptEpoch || inflightDecrypts.get(messageId) !== epoch) return;
+    if (isStale()) return;
 
     if (plain === null) {
         setWireRecord(messageId, { ...rec, status: "failed", plaintext: undefined, dims: undefined });
@@ -263,9 +269,12 @@ export function scanChannel(channelId: string | null | undefined): void {
 }
 
 export function handleKeyChanged(reason: "set" | "clear"): void {
-    decryptEpoch++;
+    userDecryptEpoch++;
     clearMediaCache(false);
-    inflightDecrypts.clear();
+    for (const [id] of inflightDecrypts) {
+        const rec = wireRecords.get(id);
+        if (!rec || !isForced(rec.channelId)) inflightDecrypts.delete(id);
+    }
 
     const snapshot = Array.from(wireRecords.entries());
     if (reason === "clear") {
@@ -291,7 +300,7 @@ export function handleKeyChanged(reason: "set" | "clear"): void {
 }
 
 export function resetEngine(): void {
-    decryptEpoch++;
+    globalDecryptEpoch++;
     clearMediaCache(true);
     inflightDecrypts.clear();
     pendingContentUpdates.clear();
@@ -367,7 +376,7 @@ export async function handleBeforeMessageSend(channelId: string, messageObj: Mes
 }
 
 export function handleBeforeMessageEdit(channelId: string, messageId: string, messageObj: MessageObject) {
-    if (shouldEncryptChannel(channelId) && messageObj.content && !looksEncrypted(messageObj.content) && !extractSizeTag(messageObj.content)) {
+    if (shouldEncryptChannel(channelId) && typeof messageObj.content === "string" && !looksEncrypted(messageObj.content) && !extractSizeTag(messageObj.content)) {
         const dims = wireRecords.get(messageId)?.dims;
         if (dims && dims.width > 0 && dims.height > 0) {
             messageObj.content = `[sz:${dims.width},${dims.height}]${messageObj.content}`;

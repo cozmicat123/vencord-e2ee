@@ -58,7 +58,8 @@ function EncryptedAttachmentTile({ attachment, channelId, senderId, dims }: Tile
     const keyAvailable = hasKey || forced;
     const { kind } = classifyAttachment(attachment.filename);
     const displayName = cleanDisplayFilename(attachment.filename);
-    const size = typeof attachment.size === "number" ? attachment.size : 0;
+    const size = typeof attachment.size === "number" && attachment.size >= 0 ? attachment.size : 0;
+    const sizeLabel = typeof attachment.size === "number" && attachment.size >= 0 ? ` (${formatBytes(size)})` : "";
 
     const [state, setState] = useState<MediaState | undefined>(() => getMediaState(attachment.url));
 
@@ -118,7 +119,7 @@ function EncryptedAttachmentTile({ attachment, channelId, senderId, dims }: Tile
         }
         return h("div", { className: "vc-aegires-media-card" },
             h("div", { className: "vc-aegires-media-bar" },
-                h("span", { className: "vc-aegires-media-name" }, `${displayName} (${formatBytes(attachment.size)})`),
+                h("span", { className: "vc-aegires-media-name" }, `${displayName}${sizeLabel}`),
                 h("a", { href: blobUrl, download: displayName, className: "vc-aegires-media-dl" }, "Download")
             )
         );
@@ -132,14 +133,14 @@ function EncryptedAttachmentTile({ attachment, channelId, senderId, dims }: Tile
 
     if (!keyAvailable || state?.status === "locked") {
         return h("div", { className: "vc-aegires-media-card", style: aspectStyle },
-            h("span", { className: "vc-aegires-media-name" }, `Encrypted ${kind}: ${displayName} (${formatBytes(attachment.size)})`),
+            h("span", { className: "vc-aegires-media-name" }, `Encrypted ${kind}: ${displayName}${sizeLabel}`),
             h(Button, { variant: "secondary", size: "small", onClick: () => openE2EEModal() }, "Set Key")
         );
     }
 
     if (state?.status === "too_large" || size > MAX_DECRYPT_BYTES) {
         return h("div", { className: "vc-aegires-media-card" },
-            h("span", { className: "vc-aegires-media-name" }, `Encrypted ${kind}: ${displayName} (${formatBytes(attachment.size)}) — exceeds ${Math.round(MAX_DECRYPT_BYTES / (1024 * 1024))} MiB limit`)
+            h("span", { className: "vc-aegires-media-name" }, `Encrypted ${kind}: ${displayName}${sizeLabel} — exceeds ${Math.round(MAX_DECRYPT_BYTES / (1024 * 1024))} MiB limit`)
         );
     }
 
@@ -155,7 +156,7 @@ function EncryptedAttachmentTile({ attachment, channelId, senderId, dims }: Tile
     }
 
     return h("div", { className: "vc-aegires-media-card", style: aspectStyle },
-        h("span", { className: "vc-aegires-media-name" }, `Encrypted ${kind}: ${displayName} (${formatBytes(attachment.size)})`),
+        h("span", { className: "vc-aegires-media-name" }, `Encrypted ${kind}: ${displayName}${sizeLabel}`),
         h(Button, {
             variant: "primary",
             size: "small",
