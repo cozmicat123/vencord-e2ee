@@ -1,5 +1,5 @@
 # STATE.md: shared memory. Read first on "start".
-Next: Verify CI build on `dev` after final audit polish, merge `dev` -> `main`, and optionally tag `v1.1.0` (for AMO-signed Firefox `.xpi`).
+Next: Verify `v1.1.0` release assets (including AMO-signed `.xpi`) on live devices (VDE, Titanium, Firefox/Iceraven) and monitor weekly auto-update CI.
 
 ## Repos, Remotes & Pins
 - Plugin repo: `~/vc-work/e2ee` (branch `dev`, default `main`) = `https://github.com/cozmicat123/vencord-e2ee`
@@ -34,4 +34,4 @@ Next: Verify CI build on `dev` after final audit polish, merge `dev` -> `main`, 
 
 ## Milestones
 - M1-M4 & v1.0.0: Core crypto, 2-way Java<->TS vectors, full Vencord plugin, encrypted media/files, AMO-signed `.xpi` — DONE.
-- Post-v1.0.0 hardening (this branch): fixed stuck mobile tooltips, single-buffer + 30s-idle `fileWorker`, streaming `decryptStream` (4 MiB Blob batching, 256 MiB cap), isolated forced-channel cache/epochs, mount-safe LRU, video `[sz:W,H]` + edit preservation, `replyStoreRef` restart fix, 32B key guard, Vencord `ff5810d` bump + auto-updating `versions.env` CI — DONE (pending CI verification & final full audit).
+- v1.1.0: Full zero-truncation audit + hardening (touch-safe tooltips, streaming `decryptStream` 4 MiB Blob batching / 256 MiB cap, 30s-idle `fileWorker`, forced-channel epoch isolation in media & engine, mount-safe LRU, video `[sz:W,H]` + empty-caption edit preservation, `.apng`, `replyStoreRef` restart fix, 32B key guard, Vencord `ff5810d` + auto-updating `versions.env` CI), merged `dev` -> `main` and tagged `v1.1.0` — DONE.
