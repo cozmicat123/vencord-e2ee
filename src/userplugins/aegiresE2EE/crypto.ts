@@ -628,3 +628,91 @@ export async function decryptStream(
         }
     }
 }
+
+export async function encryptStream(
+    reader: ByteStreamReader,
+    master: MasterKey,
+    preset: Preset,
+    channelId: string,
+    senderId: string,
+    onCipherChunk: (chunk: Uint8Array) => void | Promise<void>
+): Promise<boolean> {
+    if (!reader || !master || !preset || !channelId || !senderId) return false;
+    const q = new ByteQueue();
+    let eof = false;
+    let okm: Uint8Array | null = null;
+    let ok = false;
+
+    const fillTo = async (minBytes: number): Promise<void> => {
+        while (!eof && q.length < minBytes) {
+            const step = await reader.read();
+            if (step.done) {
+                eof = true;
+                break;
+            }
+            if (step.value && step.value.length > 0) q.push(step.value);
+        }
+    };
+
+    try {
+        const header = (VERSION_FILE << 4) | preset.index;
+        const salt = crypto.getRandomValues(new Uint8Array(SALT_LEN));
+        const info = buildInfo("file", preset, channelId, senderId);
+        okm = await hkdf(master, salt, info, preset.keyBytes + FILE_PREFIX_LEN);
+        const key = okm.subarray(0, preset.keyBytes);
+        const noncePrefix = okm.subarray(preset.keyBytes);
+        const aad = buildAad(header, salt, info);
+
+        const aesKey = preset.keyBytes === 24
+            ? null
+            : await crypto.subtle.importKey("raw", key as BufferSource, "AES-GCM", false, ["encrypt"]);
+
+        const hdr = new Uint8Array(1 + SALT_LEN);
+        hdr[0] = header;
+        hdr.set(salt, 1);
+        await onCipherChunk(hdr);
+
+        let counter = 0;
+        while (true) {
+            await fillTo(FILE_CHUNK + 1);
+            if (q.length > FILE_CHUNK) {
+                if (counter >= 0xffffffff) return false;
+                const slice = q.take(FILE_CHUNK);
+                const nonce = chunkNonce(noncePrefix, counter, false);
+                const ct = aesKey
+                    ? new Uint8Array(await crypto.subtle.encrypt(
+                        { name: "AES-GCM", iv: nonce as BufferSource, additionalData: aad as BufferSource, tagLength: preset.tagBytes * 8 },
+                        aesKey,
+                        slice as BufferSource
+                    ))
+                    : gcm192(true, key, nonce, preset.tagBytes, aad, slice);
+                await onCipherChunk(ct);
+                counter++;
+                if (!aesKey && (counter & 15) === 0) {
+                    await new Promise(r => setTimeout(r, 0));
+                }
+            } else {
+                if (counter >= 0xffffffff) return false;
+                const slice = q.take(q.length);
+                const nonce = chunkNonce(noncePrefix, counter, true);
+                const ct = aesKey
+                    ? new Uint8Array(await crypto.subtle.encrypt(
+                        { name: "AES-GCM", iv: nonce as BufferSource, additionalData: aad as BufferSource, tagLength: preset.tagBytes * 8 },
+                        aesKey,
+                        slice as BufferSource
+                    ))
+                    : gcm192(true, key, nonce, preset.tagBytes, aad, slice);
+                await onCipherChunk(ct);
+                ok = true;
+                return true;
+            }
+        }
+    } catch {
+        return false;
+    } finally {
+        okm?.fill(0);
+        if (!ok) {
+            try { await reader.cancel?.(); } catch {}
+        }
+    }
+}

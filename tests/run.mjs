@@ -120,6 +120,25 @@ for (const f of vec.files) {
     assert.equal(await cryptoMod.decryptStream(makeMockReader(bad, [500]), kUser, f.ch, f.se, () => {}), "failed");
 }
 
+// 6a2. Streaming file encryption (empty, exact 64KiB, multi-chunk, odd splits)
+for (const p of cryptoMod.PRESET_LIST) {
+    for (const len of [0, 1, 65536, 65537, 140000]) {
+        const pt = pattern(len);
+        for (const splits of [[1, 3, 7, 13, 1024], [17, 65536, 100000]]) {
+            const ctParts = [];
+            const ok = await cryptoMod.encryptStream(makeMockReader(pt, splits), kUser, p, "123456789012345678", "987654321098765432", c => { ctParts.push(c); });
+            assert.equal(ok, true, "encryptStream " + p.name + " len=" + len);
+            const wire = Buffer.concat(ctParts);
+            const dec = await cryptoMod.decryptBytes(wire, kUser, "123456789012345678", "987654321098765432");
+            assert.ok(dec, "encryptStream->decryptBytes " + p.name + " len=" + len);
+            assert.equal(Buffer.compare(dec, pt), 0, "encryptStream bytes " + p.name + " len=" + len);
+            const stParts = [];
+            assert.equal(await cryptoMod.decryptStream(makeMockReader(wire, [500]), kUser, "123456789012345678", "987654321098765432", c => stParts.push(c)), "ok");
+            assert.equal(Buffer.compare(Buffer.concat(stParts), pt), 0);
+        }
+    }
+}
+
 // 6b. Message header preset validation
 for (const m of tsOut.messages) {
     assert.equal(cryptoMod.decodeMessageHeaderPreset(m.wire)?.name, m.preset, "header preset " + m.preset);

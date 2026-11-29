@@ -1,5 +1,5 @@
 # STATE.md: shared memory. Read first on "start".
-Next: Verify `v1.1.0` release assets (including AMO-signed `.xpi`) on live devices (VDE, Titanium, Firefox/Iceraven) and monitor weekly auto-update CI.
+Next: Run blind unbiased re-audit on `dev`, then merge `dev` -> `main` (and tag `v1.1.1` if shipping streaming uploads).
 
 ## Repos, Remotes & Pins
 - Plugin repo: `~/vc-work/e2ee` (branch `dev`, default `main`) = `https://github.com/cozmicat123/vencord-e2ee`
@@ -14,12 +14,12 @@ Next: Verify `v1.1.0` release assets (including AMO-signed `.xpi`) on live devic
 ## Plugin File Map (`src/userplugins/aegiresE2EE/`)
 - `gcm192.ts`: AES-192-GCM via `@noble/ciphers` (Chromium WebCrypto rejects 192-bit keys).
 - `fileNames.ts` / `sizeTag.ts`: `<20hex>.enc.<ext>` naming (`FileNames.java` parity) and `[sz:W,H]` media dimension prefix parser.
-- `crypto.ts`: v2 message & v3 chunked file crypto (`encrypt`/`decrypt`/`encryptBytes`/`decryptBytes`/`decryptStream`), 32B master-key length enforcement, validated `decodeMessageHeaderPreset`, non-blocking AES-192 chunk yields. Zero DOM/Vencord/static-WASM imports.
+- `crypto.ts`: v2 message & v3 chunked file crypto (`encrypt`/`decrypt`/`encryptBytes`/`decryptBytes`/`encryptStream`/`decryptStream`), 32B master-key length enforcement, validated `decodeMessageHeaderPreset`, non-blocking AES-192 chunk yields. Zero DOM/Vencord/static-WASM imports.
 - `kdfWorker.ts`: single-use Blob Worker for Argon2id WASM (terminates immediately to free 64 MiB heap; lazy UMD fallback if CSP blocks workers; `onerror` + `onmessageerror` guarded).
 - `fileWorker.ts`: Blob Worker for v3 file encrypt/decrypt (AES-128/256) with single-buffer output, 30s idle auto-terminate, and `crypto_fail` vs `transport_fail` distinction (no double-decrypt).
 - `forcedKeys.ts`: built-in channel key derivation (`1562876012675465326` -> `"mojoen"`, mirrors `ForcedKeys.java`).
 - `state.ts`: session RAM-only `CryptoKey` state (`userKey`, `userEnabled`, `deriving`), `derivationGen` race guard, toast notifications.
-- `media.ts`: encrypted upload hook (`CloudUpload.prototype.upload` + `uploadFiles`), image+video dimension probing, streaming download decryption (`decryptStream` into 4 MiB Blob batches up to 256 MiB matching Aegires `ENC_VIDEO_MAX`), mount-safe LRU (100 entries) with forced-channel epoch isolation, `.apng` support.
+- `media.ts`: streaming encrypted upload hook (`encryptStream` into 4 MiB Blob batches via `CloudUpload.prototype.upload` + `uploadFiles`), image+video dimension probing, streaming download decryption (`decryptStream` into 4 MiB Blob batches up to 256 MiB matching Aegires `ENC_VIDEO_MAX`), mount-safe LRU (100 entries) with forced-channel epoch isolation, `.apng` support.
 - `engine.ts`: Flux message/reply ingestion, 12ms batched `MessageCache.commit`, LRU (2000) `WireRecord` map, preserved `replyStoreRef` on restart, fail-closed send/edit encryption preserving `[sz:W,H]`.
 - `ui.tsx` / `mediaUi.tsx` / `settings.tsx` / `styles.css`: lock button & modal (touch-safe tooltips via `(hover: none)` + blur/mouseout dismissal so tooltips never stick on mobile), inline media/file tiles (lazy `useWireRecord` only on encrypted attachments), JIT/WASM/WebCrypto diagnostics, `managedStyle`.
 - `index.tsx`: Vencord plugin entry, 3 webpack patches (`ReferencedMessageStore`, `uploadFiles`, `renderAttachments`), `CloudUpload.prototype.upload` hook.

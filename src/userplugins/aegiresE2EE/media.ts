@@ -1,8 +1,8 @@
 import type { CloudUpload, MessageAttachment } from "@vencord/discord-types";
 import { showToast, UserStore } from "@webpack/common";
 
-import { decryptStream } from "./crypto";
-import { decryptFileBytes, encryptFileBytes, terminateFileWorker } from "./fileWorker";
+import { type ByteStreamReader, decryptStream, encryptStream } from "./crypto";
+import { decryptFileBytes, terminateFileWorker } from "./fileWorker";
 import { addEncSuffix, isEncryptedFilename, randomFor } from "./fileNames";
 import { isForced, keyFor, prepare } from "./forcedKeys";
 import { getEffectiveKey, getSelectedPreset, getUserKey, shouldEncryptChannel } from "./state";
@@ -364,17 +364,48 @@ export async function encryptSingleUpload(upload: CloudUpload): Promise<void> {
         }
 
         const preset = getSelectedPreset();
-        const plain = new Uint8Array(await file.arrayBuffer());
-        const encrypted = await encryptFileBytes(plain, key, preset, channelId, senderId);
-        if (!encrypted) {
+        const blobParts: Blob[] = [];
+        let batch: BlobPart[] = [];
+        let batchBytes = 0;
+        const flushBatch = async () => {
+            if (batch.length === 0) return;
+            blobParts.push(new Blob(batch));
+            batch = [];
+            batchBytes = 0;
+            await new Promise(r => setTimeout(r, 0));
+        };
+        let readOff = 0;
+        const fileReader: ByteStreamReader = {
+            async read() {
+                if (readOff >= file.size) return { done: true };
+                const end = Math.min(readOff + STREAM_BLOB_BATCH_BYTES, file.size);
+                const buf = await file.slice(readOff, end).arrayBuffer();
+                readOff = end;
+                return { done: false, value: new Uint8Array(buf) };
+            }
+        };
+        const ok = await encryptStream(
+            fileReader,
+            key,
+            preset,
+            channelId,
+            senderId,
+            async chunk => {
+                batch.push(chunk as BlobPart);
+                batchBytes += chunk.byteLength;
+                if (batchBytes >= STREAM_BLOB_BATCH_BYTES) await flushBatch();
+            }
+        );
+        if (!ok) {
             showToast({ text: "File encryption failed — upload cancelled", variant: "critical" });
             throw new Error("AegiresE2EE: file encryption failed");
         }
+        await flushBatch();
 
         const origName = upload.filename || file.name || "file";
         const origMime = upload.mimeType || file.type || "application/octet-stream";
         const encName = addEncSuffix(randomFor(origName, origMime));
-        const encFile = new File([encrypted as BlobPart], encName, { type: "application/octet-stream" });
+        const encFile = new File(blobParts, encName, { type: "application/octet-stream" });
 
         upload.item.file = encFile;
         upload.filename = encName;
