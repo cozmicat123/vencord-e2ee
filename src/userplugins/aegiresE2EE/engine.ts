@@ -20,22 +20,43 @@ export interface WireRecord {
     readonly dims?: { readonly width: number; readonly height: number; };
 }
 
+interface RecentSentEntry {
+    readonly channelId: string;
+    readonly senderId: string;
+    readonly plaintext: string;
+    readonly preset: Preset;
+    readonly dims?: { readonly width: number; readonly height: number; };
+}
+
 const MAX_WIRE_RECORDS = 2000;
+const MAX_RECENT_SENT = 16;
 const BATCH_FLUSH_MS = 12;
 
 const wireRecords = new Map<string, WireRecord>();
+const recentSent = new Map<string, RecentSentEntry>();
 const inflightDecrypts = new Map<string, { g: number; u: number; }>();
 const messageListeners = new Map<string, Set<() => void>>();
 
 const pendingContentUpdates = new Map<string, Map<string, string>>();
 const pendingRefUpdates = new Map<string, Map<string, string>>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let flushMicrotaskQueued = false;
+
+function recordRecentSent(wire: string, entry: RecentSentEntry): void {
+    if (recentSent.has(wire)) recentSent.delete(wire);
+    recentSent.set(wire, entry);
+    if (recentSent.size > MAX_RECENT_SENT) {
+        const oldest = recentSent.keys().next().value;
+        if (oldest !== undefined) recentSent.delete(oldest);
+    }
+}
 
 let globalDecryptEpoch = 0;
 let userDecryptEpoch = 0;
 let replyStoreRef: { set?: (channelId: string, messageId: string, entry: any) => void; } | null = null;
 
 function flushPendingUpdates(): void {
+    flushMicrotaskQueued = false;
     if (flushTimer !== null) {
         clearTimeout(flushTimer);
         flushTimer = null;
@@ -82,7 +103,7 @@ function flushPendingUpdates(): void {
     if (anyRefChanged) ReferencedMessageStore.emitChange?.();
 }
 
-function queueContentUpdate(channelId: string, messageId: string, content: string): void {
+function queueContentUpdate(channelId: string, messageId: string, content: string, immediate = false): void {
     let ch = pendingContentUpdates.get(channelId);
     if (!ch) {
         ch = new Map();
@@ -97,7 +118,12 @@ function queueContentUpdate(channelId: string, messageId: string, content: strin
     }
     ref.set(messageId, content);
 
-    if (flushTimer === null) {
+    if (immediate) {
+        if (!flushMicrotaskQueued) {
+            flushMicrotaskQueued = true;
+            queueMicrotask(flushPendingUpdates);
+        }
+    } else if (flushTimer === null && !flushMicrotaskQueued) {
         flushTimer = setTimeout(flushPendingUpdates, BATCH_FLUSH_MS);
     }
 }
@@ -158,7 +184,7 @@ export function setReplyStore(store: any): void {
     replyStoreRef = store;
 }
 
-async function decryptRecord(messageId: string, rec: WireRecord): Promise<void> {
+async function decryptRecord(messageId: string, rec: WireRecord, immediate = false): Promise<void> {
     const forced = isForced(rec.channelId);
     const token = { g: globalDecryptEpoch, u: userDecryptEpoch };
     const isStale = () =>
@@ -184,7 +210,7 @@ async function decryptRecord(messageId: string, rec: WireRecord): Promise<void> 
 
     if (plain === null) {
         setWireRecord(messageId, { ...rec, status: "failed", plaintext: undefined, dims: undefined });
-        queueContentUpdate(rec.channelId, messageId, rec.wireContent);
+        queueContentUpdate(rec.channelId, messageId, rec.wireContent, immediate);
         notifyMessage(messageId);
         return;
     }
@@ -198,17 +224,17 @@ async function decryptRecord(messageId: string, rec: WireRecord): Promise<void> 
         status: "decrypted"
     });
 
-    queueContentUpdate(rec.channelId, messageId, displayText);
+    queueContentUpdate(rec.channelId, messageId, displayText, immediate);
     notifyMessage(messageId);
 }
 
-export function ingestRawMessage(msg: Partial<Message> & { referenced_message?: Partial<Message> | null; }, fallbackChannelId?: string): void {
+export function ingestRawMessage(msg: Partial<Message> & { referenced_message?: Partial<Message> | null; }, fallbackChannelId?: string, immediate = false): void {
     if (!msg?.id) return;
     const existing = wireRecords.get(msg.id);
     const channelId = msg.channel_id ?? fallbackChannelId ?? existing?.channelId;
 
     if (msg.referenced_message?.id) {
-        ingestRawMessage(msg.referenced_message, msg.referenced_message.channel_id ?? channelId);
+        ingestRawMessage(msg.referenced_message, msg.referenced_message.channel_id ?? channelId, immediate);
     }
 
     if (!channelId || typeof msg.content !== "string") return;
@@ -218,7 +244,23 @@ export function ingestRawMessage(msg: Partial<Message> & { referenced_message?: 
 
     if (looksEncrypted(msg.content)) {
         if (existing && existing.wireContent === msg.content && existing.status === "decrypted" && existing.plaintext !== undefined) {
-            queueContentUpdate(channelId, msg.id, existing.plaintext);
+            queueContentUpdate(channelId, msg.id, existing.plaintext, immediate);
+            return;
+        }
+        const sent = recentSent.get(msg.content);
+        if (sent && sent.channelId === channelId && sent.senderId === senderId && getEffectiveKey(channelId)) {
+            const rec: WireRecord = {
+                channelId,
+                senderId,
+                wireContent: msg.content,
+                plaintext: sent.plaintext,
+                dims: sent.dims,
+                status: "decrypted",
+                preset: sent.preset
+            };
+            setWireRecord(msg.id, rec);
+            queueContentUpdate(channelId, msg.id, sent.plaintext, immediate);
+            notifyMessage(msg.id);
             return;
         }
         const rec: WireRecord = {
@@ -230,7 +272,7 @@ export function ingestRawMessage(msg: Partial<Message> & { referenced_message?: 
         };
         setWireRecord(msg.id, rec);
         notifyMessage(msg.id);
-        void decryptRecord(msg.id, rec);
+        void decryptRecord(msg.id, rec, immediate);
     } else if (existing && existing.plaintext !== msg.content) {
         deleteWireRecord(msg.id);
     }
@@ -271,6 +313,9 @@ export function scanChannel(channelId: string | null | undefined): void {
 export function handleKeyChanged(reason: "set" | "clear"): void {
     userDecryptEpoch++;
     clearMediaCache(false);
+    for (const [wire, entry] of recentSent) {
+        if (!isForced(entry.channelId)) recentSent.delete(wire);
+    }
     for (const [id] of inflightDecrypts) {
         const rec = wireRecords.get(id);
         if (!rec || !isForced(rec.channelId)) inflightDecrypts.delete(id);
@@ -309,6 +354,7 @@ export function resetEngine(): void {
         queueContentUpdate(rec.channelId, id, rec.wireContent);
     }
     flushPendingUpdates();
+    recentSent.clear();
     wireRecords.clear();
     messageListeners.clear();
 }
@@ -341,12 +387,21 @@ async function encryptOutgoing(channelId: string, messageObj: MessageObject): Pr
         return { cancel: true };
     }
 
-    const wire = await encrypt(messageObj.content, key, preset, channelId, senderId);
+    const rawPlain = messageObj.content;
+    const wire = await encrypt(rawPlain, key, preset, channelId, senderId);
     if (!wire) {
         showToast({ text: "Encryption failed — message cancelled", variant: "critical" });
         return { cancel: true };
     }
 
+    const parsed = extractSizeTag(rawPlain);
+    recordRecentSent(wire, {
+        channelId,
+        senderId,
+        plaintext: parsed ? parsed.cleaned : rawPlain,
+        dims: parsed ? { width: parsed.width, height: parsed.height } : undefined,
+        preset
+    });
     messageObj.content = wire;
 }
 
@@ -398,12 +453,12 @@ export const fluxHandlers = {
         }
     },
     MESSAGE_CREATE(ev: { channelId?: string; message?: Message; }) {
-        if (ev.message) ingestRawMessage(ev.message, ev.channelId);
+        if (ev.message) ingestRawMessage(ev.message, ev.channelId, true);
     },
     MESSAGE_UPDATE(ev: { message?: Partial<Message>; }) {
         if (!ev.message?.id) return;
         if (typeof ev.message.content === "string") {
-            ingestRawMessage(ev.message, ev.message.channel_id);
+            ingestRawMessage(ev.message, ev.message.channel_id, true);
         }
     },
     MESSAGE_DELETE(ev: { id?: string; }) {

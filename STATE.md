@@ -1,5 +1,5 @@
 # STATE.md: shared memory. Read first on "start".
-Next: Confirm `v1.1.1` CI release & AMO `.xpi` signing succeed, then run live runtime checks (Discord webpack patches, CDN CORS, Vendroid `blob:` Save/Download, and Settings Diagnostics).
+Next: Live-test `builds/browser.js` on Vendroid/browser to confirm zero ciphertext flash on send, verify CDN CORS / `blob:` Save / Diagnostics, and tag `v1.1.2` if clean.
 
 ## Repos, Remotes & Pins
 - Plugin repo: `~/vc-work/e2ee` (branch `dev`, default `main`) = `https://github.com/cozmicat123/vencord-e2ee`
@@ -20,7 +20,7 @@ Next: Confirm `v1.1.1` CI release & AMO `.xpi` signing succeed, then run live ru
 - `forcedKeys.ts`: built-in channel key derivation (`1562876012675465326` -> `"mojoen"`, mirrors `ForcedKeys.java`).
 - `state.ts`: session RAM-only `CryptoKey` state (`userKey`, `userEnabled`, `deriving`), `derivationGen` race guard, toast notifications.
 - `media.ts`: streaming encrypted upload hook (`encryptStream` into 4 MiB Blob batches via `CloudUpload.prototype.upload` + `uploadFiles`, guarded strictly by `ENCRYPTED_UPLOAD_MARK`), image+video dimension probing, streaming download decryption (`decryptStream` into 4 MiB Blob batches up to 256 MiB matching Aegires `ENC_VIDEO_MAX`, forced-channel KDF failure sets `"failed"`), mount-safe LRU (100 entries) with forced-channel epoch isolation, `.apng` support.
-- `engine.ts`: Flux message/reply ingestion, 12ms batched `MessageCache.commit`, LRU (2000) `WireRecord` map, preserved `replyStoreRef` on restart, fail-closed send/edit encryption preserving `[sz:W,H]`.
+- `engine.ts`: Flux message/reply ingestion, 16-entry `recentSent` outgoing echo cache + pre-paint `queueMicrotask` flush on live `MESSAGE_CREATE`/`MESSAGE_UPDATE` (12ms batched `MessageCache.commit` for bulk loads), LRU (2000) `WireRecord` map, preserved `replyStoreRef` on restart, fail-closed send/edit encryption preserving `[sz:W,H]`.
 - `ui.tsx` / `mediaUi.tsx` / `settings.tsx` / `styles.css`: lock button & modal (touch-safe tooltips via `(hover: none)` + blur/mouseout dismissal), inline media/file tiles (lazy `useWireRecord`, 360px `max-height` on cards/placeholders/media), JIT/WASM/WebCrypto diagnostics, `managedStyle`.
 - `index.tsx`: Vencord plugin entry, 3 webpack patches (`ReferencedMessageStore`, `uploadFiles`, `renderAttachments`), `CloudUpload.prototype.upload` hook.
 
@@ -34,5 +34,6 @@ Next: Confirm `v1.1.1` CI release & AMO `.xpi` signing succeed, then run live ru
 
 ## Milestones
 - M1-M4 & v1.0.0: Core crypto, 2-way Java<->TS vectors, full Vencord plugin, encrypted media/files, AMO-signed `.xpi` — DONE.
-- v1.1.0: Full zero-truncation audit + hardening (touch-safe tooltips, streaming `decryptStream` 4 MiB Blob batching / 256 MiB cap, 30s-idle `fileWorker`, forced-channel epoch isolation in media & engine, mount-safe LRU, video `[sz:W,H]` + empty-caption edit preservation, `.apng`, `replyStoreRef` restart fix, 32B key guard, Vencord `ff5810d` + auto-updating `versions.env` CI), merged `dev` -> `main` and tagged `v1.1.0` — DONE.
-- v1.1.1: Streaming `encryptStream` uploads + blind zero-truncation re-audit fixes (forced-channel KDF failure `"failed"` state avoiding auto-decrypt loop, `ENCRYPTED_UPLOAD_MARK`-only upload skip for `*.enc` local files, 360px `max-height` on `.vc-aegires-media-card`, verified `kdfWorker.ts` UMD fallback), merged `dev` -> `main` and tagged `v1.1.1` — DONE.
+- v1.1.0: Full zero-truncation audit + hardening, merged `dev` -> `main` and tagged `v1.1.0` — DONE.
+- v1.1.1: Streaming `encryptStream` uploads + blind re-audit fixes (`media.ts` forced-KDF `"failed"` state & `ENCRYPTED_UPLOAD_MARK` guard, `styles.css` 360px card cap, verified `kdfWorker.ts` UMD fallback), merged `dev` -> `main` and tagged `v1.1.1` — DONE.
+- Post-v1.1.1: Eliminated outgoing ciphertext flash on send via 16-entry `recentSent` echo cache + `queueMicrotask` pre-paint flush in `engine.ts`, merged `dev` -> `main` — DONE.
