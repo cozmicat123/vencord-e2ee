@@ -1,10 +1,10 @@
 # STATE.md: shared memory. Read first on "start".
-Next: Live-test `builds/browser.js` on Vendroid/browser to confirm zero ciphertext flash on send, verify CDN CORS / `blob:` Save / Diagnostics, and tag `v1.1.2` if clean.
+Next: Confirm `v1.1.2` CI release & AMO `.xpi` signing succeed, then live-test on Vendroid/browser (zero ciphertext flash on send, CDN CORS, `blob:` Save, and Settings Diagnostics).
 
 ## Repos, Remotes & Pins
 - Plugin repo: `~/vc-work/e2ee` (branch `dev`, default `main`) = `https://github.com/cozmicat123/vencord-e2ee`
 - Upstream Aegires: `~/Aegires` (branch `gen3` @ `e7b2ae2`) = `https://github.com/Curione23/Aegires`
-- Upstream Vencord: `~/vc-work/Vencord` = `https://github.com/Vendicated/Vencord` (pinned in `versions.env` @ `ff5810d`)
+- Upstream Vencord: `~/vc-work/Vencord` = `https://github.com/Vendicated/Vencord` (pinned in `versions.env` @ `02579c4`)
 - VendroidEnhanced: `~/vc-work/vde-plugin` = `https://git.nin0.dev/VendroidEnhanced/plugin` (pinned in `versions.env` @ `3741bd8`), app `~/vc-work/vde-app` (`50c0ae0`)
 - Siblings: `~/vc-work/aliucord-e2ee` (`cozmicat123/aliucord-e2ee`), `~/vc-work/valenced-e2ee` (`cozmicat123/valenced-e2ee`)
 - CI pins live in `versions.env` (`VENCORD_SHA`, `VDE_PLUGIN_SHA`, `HASH_WASM_VER=4.13.0`, `NOBLE_CIPHERS_VER=2.4.0`). Weekly schedule (Mon 03:00 UTC) + manual `update_deps` tests upstream Vencord/VDE first and only bumps `versions.env` + publishes if `tests/run.mjs`, `pnpm test:ts`, and `pnpm buildWeb` all pass.
@@ -36,4 +36,4 @@ Next: Live-test `builds/browser.js` on Vendroid/browser to confirm zero cipherte
 - M1-M4 & v1.0.0: Core crypto, 2-way Java<->TS vectors, full Vencord plugin, encrypted media/files, AMO-signed `.xpi` — DONE.
 - v1.1.0: Full zero-truncation audit + hardening, merged `dev` -> `main` and tagged `v1.1.0` — DONE.
 - v1.1.1: Streaming `encryptStream` uploads + blind re-audit fixes (`media.ts` forced-KDF `"failed"` state & `ENCRYPTED_UPLOAD_MARK` guard, `styles.css` 360px card cap, verified `kdfWorker.ts` UMD fallback), merged `dev` -> `main` and tagged `v1.1.1` — DONE.
-- Post-v1.1.1: Eliminated outgoing ciphertext flash on send via 16-entry `recentSent` echo cache + `queueMicrotask` pre-paint flush in `engine.ts`, merged `dev` -> `main` — DONE.
+- v1.1.2: Eliminated outgoing ciphertext flash on send via 16-entry `recentSent` echo cache + `queueMicrotask` pre-paint flush in `engine.ts` + Vencord `02579c4` bump, merged `dev` -> `main` and tagged `v1.1.2` — DONE.
